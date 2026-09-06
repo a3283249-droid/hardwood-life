@@ -27113,6 +27113,404 @@ if(typeof identityPreviewDefaultOpen==='function'){
 })();
 /* HARDWOOD MULTIPLAYER COST GUARD V1 · END */
 
+/* HARDWOOD MULTIPLAYER / LOCAL DUO STABILITY HOTFIX 2026-09-06 · START
+   ------------------------------------------------------------------
+   Player-report fixes:
+     1) Local duo can hand off control at every stable decision/wait phase.
+     2) Shared Draft does not wait for a peer who is already a professional or
+        is not in the same draft year; stale draft waits self-repair.
+     3) Training dice owns one local transaction and fails safely when an event
+        callback was stripped by serialization / an old save.
+     4) Lobby signaling remains alive until the game actually starts, so a
+        transient WebRTC DataChannel drop can renegotiate instead of ejecting P2.
+     5) P2 may build in parallel for teammate/rival origins; if P1's origin is
+        not ready yet, the finished P2 build is queued and auto-committed later.
+     6) Finishing one local career keeps an explicit route back to the survivor.
+   ------------------------------------------------------------------ */
+(function(){
+  'use strict';
+
+  var HARDWOOD_STABILITY_HOTFIX_VERSION=1;
+  var _hwEventHandlerRegistry=new Map();
+  var _hwLobbyReconnectBusy=false;
+  var _hwPendingP2CommitTimer=null;
+
+  function _hwEsc(v){return String(v==null?'':v).replace(/[&<>\"]/g,function(c){return({'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;'})[c]||c;});}
+  function _hwRolling(){try{return !!(typeof document!=='undefined'&&document.querySelector&&document.querySelector('.die.rolling'));}catch(_){return false;}}
+  function _hwLobbyActive(){try{return !!(typeof MultiplayerLobbyRuntime!=='undefined'&&MultiplayerLobbyRuntime&&MultiplayerLobbyRuntime.phase==='lobby'&&['host','guest'].includes(String(MultiplayerLobbyRuntime.role||'')));}catch(_){return false;}}
+  function _hwIntentionalDisconnect(reason){return /主動|返回首頁|離開房間|leave room|manual disconnect|logout|關閉多人/i.test(String(reason||''));}
+  function _hwWsOpen(){try{return !!(MultiplayerSignalRuntime&&MultiplayerSignalRuntime.ws&&MultiplayerSignalRuntime.ws.readyState===WebSocket.OPEN);}catch(_){return false;}}
+
+  /* ------------------------------------------------------------------
+     LOCAL DUO: switching is a local ownership action, not a phase whitelist.
+     Only block while a truly transient transaction is running.
+     ------------------------------------------------------------------ */
+  if(typeof localDuoSwitchAllowed==='function'){
+    var _hwBaseLocalDuoSwitchAllowed=localDuoSwitchAllowed;
+    localDuoSwitchAllowed=function(){
+      try{
+        var s=GameSession;
+        if(s&&s.mode==='local_duo'&&s.players&&s.players.P1&&s.players.P2){
+          if(G&&G._interpersonalAutoResolving)return false;
+          if(_hwRolling())return false;
+          if(G&&G._hwTrainingDiceBusy)return false;
+          if(typeof MultiplayerLobbyRuntime!=='undefined'&&MultiplayerLobbyRuntime&&MultiplayerLobbyRuntime.creating)return false;
+          return true;
+        }
+      }catch(_){}
+      return _hwBaseLocalDuoSwitchAllowed.apply(this,arguments);
+    };
+  }
+
+  /* Retirement/end pages bypass the normal game shell, so keep a direct
+     survivor hand-off button there as well. */
+  if(typeof renderEnd==='function'){
+    var _hwBaseRenderEnd=renderEnd;
+    renderEnd=function(){
+      var out=_hwBaseRenderEnd.apply(this,arguments);
+      try{
+        var s=GameSession;
+        if(!s||s.mode!=='local_duo'||!s.players||!G||!app||!app.insertAdjacentHTML)return out;
+        var id=(typeof sharedHumanPlayerId==='function'&&sharedHumanPlayerId(G))||s.activePlayerId||'P1';
+        var peerId=String(id)==='P1'?'P2':'P1',peer=s.players[peerId];
+        if(!peer||peer.retired||app.querySelector('[data-hw-survivor-switch]'))return out;
+        app.insertAdjacentHTML('beforeend','<div class="wrap" data-hw-survivor-switch><div class="panel" style="border-color:rgba(77,163,255,.42)"><div class="label" style="color:#7FC1FF">共享世界仍在繼續</div><h3 style="margin:7px 0">'+_hwEsc(peer.name||peerId)+' 的生涯還沒有結束</h3><p class="small">這名球員的退休頁不會關閉另一位玩家。可直接切回 '+_hwEsc(peerId)+' 繼續同一份共享世界。</p><button type="button" class="btn gold mt12" data-hw-survivor-switch-btn>切換到 '+_hwEsc(peer.name||peerId)+' ▶</button></div></div>');
+        var b=app.querySelector('[data-hw-survivor-switch-btn]');
+        if(b)b.onclick=function(){if(typeof setActivePlayer==='function'&&setActivePlayer(peerId)){if(typeof render==='function')render();}};
+      }catch(e){try{console.warn('[Hardwood hotfix] survivor handoff',e);}catch(_){}}
+      return out;
+    };
+  }
+
+  /* ------------------------------------------------------------------
+     SHARED DRAFT: a player already in pro basketball cannot be an unresolved
+     participant in a later college player's NBA draft.
+     ------------------------------------------------------------------ */
+  function _hwDraftPeerEligible(peer,year){
+    if(!peer||peer.retired)return false;
+    if(Number(peer.year)!==Number(year))return false;
+    if(String(peer.stage||'')==='pro')return false;
+    if(String(peer.phase||'')==='end')return false;
+    return true;
+  }
+  if(typeof _phase12kCoordinateDraft==='function'){
+    _phase12kCoordinateDraft=function(state){
+      var st=state||G,peer=(typeof _phase12kPeer==='function')?_phase12kPeer(st):null;
+      return !!(typeof _phase12kIsDuo==='function'&&_phase12kIsDuo()&&peer&&_hwDraftPeerEligible(peer.p,st&&st.year));
+    };
+  }
+  if(typeof _phase12kTryResolveDraft==='function'){
+    var _hwBaseTryResolveDraft=_phase12kTryResolveDraft;
+    _phase12kTryResolveDraft=function(rec,world,session){
+      try{
+        var s=session||GameSession,y=Number(rec&&rec.year)||0;
+        if(rec&&!rec.resolved&&s&&s.players&&y){
+          rec.decisions=rec.decisions&&typeof rec.decisions==='object'?rec.decisions:{};
+          rec.entries=rec.entries&&typeof rec.entries==='object'?rec.entries:{};
+          ['P1','P2'].forEach(function(id){
+            var p=s.players[id];
+            if(rec.entries[id])return;
+            if(!p||p.retired||Number(p.year)!==y||String(p.stage||'')==='pro'||String(p.phase||'')==='end'){
+              rec.decisions[id]=rec.decisions[id]||'not_entering';
+            }
+          });
+        }
+      }catch(e){try{console.warn('[Hardwood hotfix] draft repair',e);}catch(_){}}
+      return _hwBaseTryResolveDraft.apply(this,arguments);
+    };
+  }
+
+  /* ------------------------------------------------------------------
+     EVENT HANDLER REHYDRATION: functions disappear in JSON snapshots. Keep a
+     per-runtime registry before serialization and restore by event signature.
+     ------------------------------------------------------------------ */
+  function _hwEventSig(ev){
+    try{if(typeof networkEventRuntimeSignature==='function')return networkEventRuntimeSignature(ev);}
+    catch(_){}
+    var e=ev||{},labels=Array.isArray(e.o)?e.o.map(function(o){return String(o&&o.l||'');}):[];
+    return String(e.t||'')+'::'+labels.join('||');
+  }
+  function _hwPlayerKey(player){var p=player||{};return String(p._sharedPlayerId||'')+'|'+String(p.seed||p.name||'player');}
+  function _hwRememberEventHandlers(player){
+    if(!player||typeof player!=='object')return false;
+    var prefix=_hwPlayerKey(player),saved=0;
+    function remember(ev){
+      if(!ev||!Array.isArray(ev.o))return;
+      var sig=_hwEventSig(ev);if(!sig)return;
+      ev.o.forEach(function(o){if(o&&typeof o.f==='function'){_hwEventHandlerRegistry.set(prefix+'|'+sig+'|'+String(o.l||''),o.f);saved++;}});
+    }
+    (Array.isArray(player.seasonEvents)?player.seasonEvents:[]).forEach(remember);
+    if(player._jones&&player._jones.event)remember(player._jones.event);
+    return saved>0;
+  }
+  function _hwRestoreEventHandlers(player){
+    if(!player||typeof player!=='object')return false;
+    var prefix=_hwPlayerKey(player),restored=0;
+    function restore(ev){
+      if(!ev||!Array.isArray(ev.o))return;
+      var sig=_hwEventSig(ev);if(!sig)return;
+      ev.o.forEach(function(o){
+        if(!o||typeof o.f==='function')return;
+        var f=_hwEventHandlerRegistry.get(prefix+'|'+sig+'|'+String(o.l||''));
+        if(typeof f==='function'){o.f=f;restored++;}
+      });
+    }
+    (Array.isArray(player.seasonEvents)?player.seasonEvents:[]).forEach(restore);
+    if(player._jones&&player._jones.event)restore(player._jones.event);
+    return restored>0;
+  }
+  if(typeof beginTraining==='function'){
+    var _hwBaseBeginTraining=beginTraining;
+    beginTraining=function(){var out=_hwBaseBeginTraining.apply(this,arguments);try{_hwRememberEventHandlers(G);}catch(_){}return out;};
+  }
+  if(typeof networkPlayerSnapshot==='function'){
+    var _hwBaseNetworkPlayerSnapshot=networkPlayerSnapshot;
+    networkPlayerSnapshot=function(state){try{_hwRememberEventHandlers(state);}catch(_){}return _hwBaseNetworkPlayerSnapshot.apply(this,arguments);};
+  }
+  if(typeof networkRehydrateSession==='function'){
+    var _hwBaseNetworkRehydrateSession=networkRehydrateSession;
+    networkRehydrateSession=function(){var s=_hwBaseNetworkRehydrateSession.apply(this,arguments);try{if(s&&s.players){_hwRestoreEventHandlers(s.players.P1);_hwRestoreEventHandlers(s.players.P2);}}catch(_){}return s;};
+  }
+
+  /* ------------------------------------------------------------------
+     TRAINING DICE: one transaction, null-safe DOM, safe callback fallback.
+     This replaces the last wrapper so async exceptions cannot strand the die.
+     ------------------------------------------------------------------ */
+  if(typeof resolveOption==='function'){
+    resolveOption=function(i){
+      var st=G;if(!st||st._hwTrainingDiceBusy)return false;
+      var ev=Array.isArray(st.seasonEvents)?st.seasonEvents[st.eventIdx]:null,opt=ev&&Array.isArray(ev.o)?ev.o[Number(i)]:null,panel=(typeof $==='function')?$('#evpanel'):null;
+      if(!ev||!opt||!panel)return false;
+      try{_hwRestoreEventHandlers(st);}catch(_){}
+      st._hwTrainingDiceBusy=true;
+      try{if(typeof _phase12qMarkLocalLease==='function')_phase12qMarkLocalLease('training-dice',4200);}catch(_){}
+      panel.innerHTML='<div class="label">命運骰</div><div class="dice-stage"><div class="die rolling" id="die">'+pipHTML(1)+'</div><div class="roll-caption" id="rollcap">擲骰中…</div></div>';
+      var die=(typeof $==='function')?$('#die'):null,ticks=0;
+      var iv=setInterval(function(){if(die&&die.isConnected!==false)die.innerHTML=pipHTML(1+Math.floor(rawRnd()*6));ticks++;},70);
+      setTimeout(function(){
+        clearInterval(iv);
+        var failed=null,outcome=null,roll=rint(1,6);
+        try{
+          if(G!==st)throw new Error('active player changed during dice');
+          if(die){die.classList.remove('rolling');die.innerHTML=pipHTML(roll);}
+          var rollcap=(typeof $==='function')?$('#rollcap'):null;if(rollcap)rollcap.innerHTML='擲出 <b class="oswald" style="color:var(--gold);font-size:18px">'+roll+'</b>';
+          if(typeof opt.f!=='function')_hwRestoreEventHandlers(st);
+          if(typeof opt.f!=='function'){
+            outcome={text:'事件處理資料曾在同步時遺失；本次已用安全模式完成，不會卡住生涯。',attr:{}};
+          }else{
+            try{outcome=opt.f(roll);}catch(e){failed=e;outcome={text:'事件結果發生例外；系統已用安全模式完成本回合，避免重複套用效果。',attr:{}};}
+          }
+          if(!outcome||typeof outcome!=='object')outcome={text:'事件已完成。',attr:{}};
+          if(typeof outcome.text!=='string')outcome.text=String(outcome.text||'事件已完成。');
+          try{sanitizeOutcomeForRoll(outcome,roll);}catch(e){failed=failed||e;}
+          if(roll<=2&&outcome.attr){for(var k0 in outcome.attr){if(outcome.attr[k0]>0)outcome.attr[k0]=chance(.5)?-1:0;}}
+          if(outcome.attr){for(var entry of Object.entries(outcome.attr)){var k=entry[0],d=entry[1];if(MASTERY_SKILLS.includes(k)&&Number(d)>0){var q=eventGrowthQuote(k,Number(d),st),m=normalizeCareerDifficulty(st.difficultyMode)==='realistic'?q.efficiency:1;addMastery(k,Math.min(.75,Number(d)*.28*m),String(ev.t||'事件')+' · '+String(opt.l||'選擇'),st,{source:'event',year:st.year});}}}
+          applyEffects(outcome);
+          if(outcome.transfer&&st._transferredTo)outcome.text+=' '+transferFlavor(st._transferredTo);
+          var deltas=[];
+          if(outcome.attr)for(var k1 in outcome.attr){var d1=outcome.attr[k1];if(!d1)continue;deltas.push('<span class="delta '+(d1>=0?'pos':'neg')+'">'+(ATTR_LABEL[k1]||k1)+' '+(d1>=0?'+':'')+d1+'</span>');}
+          if(outcome.growthProgress)for(var gp of Object.entries(outcome.growthProgress)){var kg=gp[0],g=gp[1];if(!g||Number(g.raw)<=0)continue;var pct=Math.round(clamp(Number(g.progress)||0,0,.999)*100),eff=Math.round((Number(g.efficiency)||0)*100);deltas.push('<span class="delta pos">'+(ATTR_LABEL[kg]||kg)+' 發展進度 '+pct+'% · 轉化 '+eff+'%</span>');}
+          if(outcome.health)deltas.push('<span class="delta '+(outcome.health>=0?'pos':'neg')+'">健康 '+(outcome.health>=0?'+':'')+outcome.health+'</span>');
+          if(outcome.money){var isPos=outcome.money>0;deltas.push('<span class="delta '+(isPos?'pos':'neg')+'">$ '+(isPos?'+':'')+fmtMoney(outcome.money)+'</span>');}
+          if(outcome.fame)deltas.push('<span class="delta '+(outcome.fame>=0?'pos':'neg')+'">熱度 '+(outcome.fame>=0?'+':'')+outcome.fame+'</span>');
+          if(outcome.morale)deltas.push('<span class="delta '+(outcome.morale>=0?'pos':'neg')+'">士氣 '+(outcome.morale>=0?'+':'')+outcome.morale+'</span>');
+          if(outcome.pot)deltas.push('<span class="delta '+(outcome.pot>=0?'pos':'neg')+'">天賦評估 '+(outcome.pot>0?'↑':'↓')+'</span>');
+          if(outcome.recruitMove){var up=outcome.recruitMove<0;deltas.push('<span class="delta '+(up?'pos':'neg')+'">全美招募順位 '+(up?'↑':'↓')+Math.abs(outcome.recruitMove)+'</span>');}
+          if(outcome.boardMove){var up2=outcome.boardMove<0;deltas.push('<span class="delta '+(up2?'pos':'neg')+'">Big Board '+(up2?'↑':'↓')+Math.abs(outcome.boardMove)+'</span>');}
+          if(outcome.draftStockMove)deltas.push('<span class="delta '+(outcome.draftStockMove>0?'pos':'neg')+'">選秀行情 '+(outcome.draftStockMove>0?'+':'')+outcome.draftStockMove+'</span>');
+          var good=tier(roll)==='high',bad=tier(roll)==='low',oc=document.createElement('div');oc.className='outcome '+(good?'good':bad?'bad':'');oc.innerHTML='<div class="ot">'+outcome.text+'</div>'+(deltas.length?'<div class="deltas">'+deltas.join('')+'</div>':'');panel.appendChild(oc);
+          refreshHUD();
+          var isLast=st.eventIdx>=st.seasonEvents.length-1;
+          setAction([{t:isLast?'完成訓練 ✓':'下一個事件 ▶',cls:isLast?'gold':'',fn:function(){st._hwTrainingDiceBusy=false;st.eventIdx++;st.lastAttr={...st.attr};render();}}]);
+        }catch(e){
+          failed=failed||e;
+          try{if(die){die.classList.remove('rolling');die.innerHTML=pipHTML(roll);}}catch(_){}
+          try{panel.insertAdjacentHTML('beforeend','<div class="outcome bad"><div class="ot">事件處理遇到同步例外，已停止本次重複結算。請按下方按鈕繼續，不需要重新連線。</div></div>');}catch(_){}
+          try{setAction([{t:'跳過這個異常事件 ▶',cls:'gold',fn:function(){st._hwTrainingDiceBusy=false;st.eventIdx++;st.lastAttr={...st.attr};render();}}]);}catch(_){}
+        }finally{
+          if(failed)try{console.error('[Hardwood hotfix] training dice recovered',failed);}catch(_){}
+          if(!failed)st._hwTrainingDiceBusy=false;
+          try{_hwRememberEventHandlers(st);}catch(_){}
+          try{if(MultiplayerNetRuntime&&MultiplayerNetRuntime.role==='guest'&&typeof networkScheduleGuestProposal==='function')setTimeout(function(){networkScheduleGuestProposal();},80);}catch(_){}
+        }
+      },850);
+      return true;
+    };
+  }
+
+  /* Jones Cup uses the same serialized option shape. Restore callbacks before
+     its original resolver runs, and use a neutral callback instead of freezing. */
+  if(typeof jonesResolveOption==='function'){
+    var _hwBaseJonesResolveOption=jonesResolveOption;
+    jonesResolveOption=function(i){
+      try{
+        _hwRememberEventHandlers(G);_hwRestoreEventHandlers(G);
+        var ev=G&&G._jones&&G._jones.event,opt=ev&&ev.o&&ev.o[Number(i)];
+        if(opt&&typeof opt.f!=='function')opt.f=function(){return {text:'事件同步資料已安全修復，本回合不套用額外效果。',attr:{}};};
+      }catch(_){}
+      return _hwBaseJonesResolveOption.apply(this,arguments);
+    };
+  }
+
+  /* ------------------------------------------------------------------
+     LOBBY SIGNALING: do not close the Worker socket during character creation.
+     The late cost-guard's scheduled close now becomes a no-op until START.
+     ------------------------------------------------------------------ */
+  if(typeof networkSignalClose==='function'){
+    var _hwBaseNetworkSignalClose=networkSignalClose;
+    networkSignalClose=function(options){
+      var opts=options&&typeof options==='object'?options:{},preserve=opts.preserveRoom!==false;
+      if(preserve&&_hwLobbyActive()&&!opts.forceLobbyClose)return false;
+      return _hwBaseNetworkSignalClose.apply(this,arguments);
+    };
+  }
+
+  function _hwResetPeerTransport(){
+    try{
+      var ch=MultiplayerNetRuntime&&MultiplayerNetRuntime.channel,pc=MultiplayerNetRuntime&&MultiplayerNetRuntime.pc;
+      if(ch){try{ch.onclose=null;ch.onerror=null;ch.onopen=null;ch.onmessage=null;}catch(_){}try{ch.close();}catch(_){}}
+      if(pc){try{pc.onconnectionstatechange=null;pc.oniceconnectionstatechange=null;pc.onicecandidate=null;pc.ondatachannel=null;}catch(_){}try{pc.close();}catch(_){}}
+      if(MultiplayerNetRuntime){MultiplayerNetRuntime.channel=null;MultiplayerNetRuntime.pc=null;MultiplayerNetRuntime.incomingChunks&&MultiplayerNetRuntime.incomingChunks.clear&&MultiplayerNetRuntime.incomingChunks.clear();}
+    }catch(_){}
+  }
+  function _hwLobbyReconnect(role){
+    if(_hwLobbyReconnectBusy||!_hwLobbyActive())return false;
+    _hwLobbyReconnectBusy=true;
+    var l=MultiplayerLobbyRuntime,room=networkRoomCodeNormalize(l.roomCode||MultiplayerSignalRuntime.lastRoomCode||''),base=String(MultiplayerSignalRuntime.baseUrl||phase8SignalServer&&phase8SignalServer()||'').trim();
+    l._transportRetries=(Number(l._transportRetries)||0)+1;
+    if(l._transportRetries>4){
+      l.lastError='P2P 連線連續失敗。房間仍保留；若兩台裝置位於校園／公司／行動網路，請設定 TURN 中繼後再試。';
+      if(MultiplayerNetRuntime){MultiplayerNetRuntime.status='lobby_connection_error';MultiplayerNetRuntime.lastError=l.lastError;}
+      _hwLobbyReconnectBusy=false;try{renderOnlineLobby();}catch(_){}return false;
+    }
+    try{if(MultiplayerNetRuntime){MultiplayerNetRuntime.status='lobby_reconnecting';MultiplayerNetRuntime.lastError='';MultiplayerNetRuntime.role=role;MultiplayerNetRuntime.playerId=role==='host'?'P1':'P2';}}catch(_){}
+    var finish=function(){_hwLobbyReconnectBusy=false;};
+    if(_hwWsOpen()){
+      if(role==='host'){
+        try{MultiplayerSignalRuntime.offerStarted=false;MultiplayerSignalRuntime.pendingIce=[];MultiplayerSignalRuntime.remoteReady=false;}catch(_){}
+        setTimeout(function(){try{networkSignalStartHostOffer();}catch(_){}finish();},260);
+      }else{setTimeout(finish,600);}
+      return true;
+    }
+    if(!base||!networkRoomCodeValid(room)){finish();return false;}
+    Promise.resolve().then(function(){return networkSignalConnect(base,room,role);}).then(function(){
+      if(role==='host'){try{MultiplayerSignalRuntime.offerStarted=false;}catch(_){}}
+    }).catch(function(e){l.lastError='重新連線失敗：'+String(e&&e.message||e);}).finally(function(){finish();try{renderOnlineLobby();}catch(_){};});
+    return true;
+  }
+
+  if(typeof networkHandleDisconnect==='function'){
+    var _hwBaseNetworkHandleDisconnect=networkHandleDisconnect;
+    networkHandleDisconnect=function(reason){
+      if(_hwLobbyActive()&&!_hwIntentionalDisconnect(reason)){
+        var l=MultiplayerLobbyRuntime,role=String(l.role||MultiplayerNetRuntime&&MultiplayerNetRuntime.role||'');
+        _hwResetPeerTransport();
+        if(role==='host'){l.connected.P2=false;}else if(role==='guest'){l.connected.P1=false;}
+        try{if(typeof renderOnlineLobby==='function')renderOnlineLobby();}catch(_){}
+        _hwLobbyReconnect(role);
+        return {reconnect:true,lobby:true,role:role,reason:String(reason||'disconnected')};
+      }
+      return _hwBaseNetworkHandleDisconnect.apply(this,arguments);
+    };
+  }
+
+  /* Reset lobby retry counter on a real DataChannel open. */
+  if(typeof networkBindDataChannel==='function'){
+    var _hwBaseNetworkBindDataChannel=networkBindDataChannel;
+    networkBindDataChannel=function(channel,role){
+      var out=_hwBaseNetworkBindDataChannel.apply(this,arguments);
+      try{
+        if(channel&&!channel.__hardwoodStabilityOpenWrapped){
+          channel.__hardwoodStabilityOpenWrapped=true;
+          var oldOpen=channel.onopen;
+          channel.onopen=function(){var r;if(typeof oldOpen==='function')r=oldOpen.apply(this,arguments);try{if(MultiplayerLobbyRuntime){MultiplayerLobbyRuntime._transportRetries=0;MultiplayerLobbyRuntime.lastError=null;}}catch(_){}return r;};
+        }
+      }catch(_){}
+      return out;
+    };
+  }
+
+  /* Show lobby transport errors without discarding the room / built players. */
+  if(typeof renderOnlineLobby==='function'){
+    var _hwBaseRenderOnlineLobby=renderOnlineLobby;
+    renderOnlineLobby=function(){
+      var out=_hwBaseRenderOnlineLobby.apply(this,arguments);
+      try{
+        var l=MultiplayerLobbyRuntime;if(!l||l.phase!=='lobby'||!l.lastError||!app||app.querySelector('[data-hw-lobby-error]'))return out;
+        var panel=app.querySelector('.panel'),leave=app.querySelector('[data-lobby-leave]');if(!panel)return out;
+        var box=document.createElement('div');box.setAttribute('data-hw-lobby-error','');box.className='outcome bad mt12';box.innerHTML='<div class="ot">'+_hwEsc(l.lastError)+'</div>';
+        if(leave)panel.insertBefore(box,leave);else panel.appendChild(box);
+      }catch(_){}
+      return out;
+    };
+  }
+
+  /* ------------------------------------------------------------------
+     PARALLEL P2 BUILDER for teammate/rival origins.
+     Let P2 build immediately. Only the school/origin commit waits for P1.
+     ------------------------------------------------------------------ */
+  function _hwOriginMode(){try{return typeof _phase12qOriginMode==='function'?_phase12qOriginMode():_phase12iOriginMode(MultiplayerLobbyRuntime&&MultiplayerLobbyRuntime.worldSettings&&MultiplayerLobbyRuntime.worldSettings.sharedOrigin);}catch(_){return 'separate';}}
+  function _hwOriginReady(){try{return !!(typeof _phase12qEnsureOriginContract==='function'&&_phase12qEnsureOriginContract());}catch(_){return false;}}
+  if(typeof beginOnlineLobbyCharacterCreation==='function'){
+    var _hwBaseBeginOnlineLobbyCharacterCreation=beginOnlineLobbyCharacterCreation;
+    beginOnlineLobbyCharacterCreation=function(playerId){
+      var l=MultiplayerLobbyRuntime,target=String(playerId||l&&l.playerId||''),mode=_hwOriginMode();
+      if(target==='P2'&&['teammates','rivals'].includes(mode)&&!_hwOriginReady()){
+        if(!l||!l.worldSettings){if(l)l.lastError='尚未收到 Host 世界設定';try{renderOnlineLobby();}catch(_){}return false;}
+        /* Phase 9 captured the original Phase 8 builder before origin-order
+           restrictions were added; use it only for this parallel-build case. */
+        if(typeof _phase9BaseBeginOnlineLobbyCharacterCreation==='function')return _phase9BaseBeginOnlineLobbyCharacterCreation.call(this,playerId);
+      }
+      return _hwBaseBeginOnlineLobbyCharacterCreation.apply(this,arguments);
+    };
+  }
+
+  if(typeof commitOnlineLobbyCreation==='function'){
+    var _hwBaseCommitOnlineLobbyCreation=commitOnlineLobbyCreation;
+    commitOnlineLobbyCreation=function(identity,pos,creation){
+      var l=MultiplayerLobbyRuntime,target=String(l&&l.playerId||''),mode=_hwOriginMode();
+      if(target==='P2'&&['teammates','rivals'].includes(mode)&&!_hwOriginReady()){
+        try{l.pendingP2Creation={identity:JSON.parse(JSON.stringify(identity||{})),pos:String(pos||'SG'),creation:JSON.parse(JSON.stringify(creation||{}))};}catch(_){l.pendingP2Creation={identity:identity||{},pos:String(pos||'SG'),creation:creation||{}};}
+        l.creating=false;l.lastError='P2 角色已暫存；等 P1 完成高中起點後會自動加入房間，不需要重捏。';
+        try{renderOnlineLobby({force:true});}catch(_){try{renderOnlineLobby();}catch(__){}}
+        return {pending:true,playerId:'P2'};
+      }
+      return _hwBaseCommitOnlineLobbyCreation.apply(this,arguments);
+    };
+  }
+
+  function _hwTryCommitPendingP2(){
+    var l=MultiplayerLobbyRuntime;if(!l||l.role!=='guest'||l.phase!=='lobby'||!l.pendingP2Creation||!_hwOriginReady()||l.players&&l.players.P2)return false;
+    if(_hwPendingP2CommitTimer)return true;
+    _hwPendingP2CommitTimer=setTimeout(function(){
+      _hwPendingP2CommitTimer=null;var row=l.pendingP2Creation;if(!row||!_hwOriginReady())return;
+      l.pendingP2Creation=null;l.lastError=null;
+      try{_hwBaseCommitOnlineLobbyCreation(row.identity,row.pos,row.creation);}catch(e){l.pendingP2Creation=row;l.lastError='P2 自動完成失敗：'+String(e&&e.message||e);try{renderOnlineLobby({force:true});}catch(_){}}
+    },0);
+    return true;
+  }
+  if(typeof lobbyApplySnapshot==='function'){
+    var _hwBaseLobbyApplySnapshot=lobbyApplySnapshot;
+    lobbyApplySnapshot=function(){var out=_hwBaseLobbyApplySnapshot.apply(this,arguments);try{_hwTryCommitPendingP2();}catch(_){}return out;};
+  }
+
+  /* Expose tiny diagnostics for regression testing in the browser console. */
+  try{
+    if(typeof window!=='undefined'){
+      window.__HARDWOOD_STABILITY_HOTFIX_VERSION=HARDWOOD_STABILITY_HOTFIX_VERSION;
+      window.__HARDWOOD_STABILITY_HOTFIX={
+        version:HARDWOOD_STABILITY_HOTFIX_VERSION,
+        localSwitchAllowed:function(){return typeof localDuoSwitchAllowed==='function'?localDuoSwitchAllowed():false;},
+        lobbyActive:_hwLobbyActive,
+        lobbySignalOpen:_hwWsOpen,
+        eventHandlerCount:function(){return _hwEventHandlerRegistry.size;},
+        draftPeerEligible:_hwDraftPeerEligible
+      };
+    }
+  }catch(_){}
+})();
+/* HARDWOOD MULTIPLAYER / LOCAL DUO STABILITY HOTFIX 2026-09-06 · END */
+
 </script>
 </body>
 </html>
