@@ -27130,7 +27130,7 @@ if(typeof identityPreviewDefaultOpen==='function'){
 (function(){
   'use strict';
 
-  var HARDWOOD_STABILITY_HOTFIX_VERSION=1;
+  var HARDWOOD_STABILITY_HOTFIX_VERSION=2;
   var _hwEventHandlerRegistry=new Map();
   var _hwLobbyReconnectBusy=false;
   var _hwPendingP2CommitTimer=null;
@@ -27186,17 +27186,21 @@ if(typeof identityPreviewDefaultOpen==='function'){
      SHARED DRAFT: a player already in pro basketball cannot be an unresolved
      participant in a later college player's NBA draft.
      ------------------------------------------------------------------ */
-  function _hwDraftPeerEligible(peer,year){
-    if(!peer||peer.retired)return false;
-    if(Number(peer.year)!==Number(year))return false;
-    if(String(peer.stage||'')==='pro')return false;
-    if(String(peer.phase||'')==='end')return false;
-    return true;
+  function _hwDraftPeerEligible(peer,year,state){
+    /* IMPORTANT: this answers whether the NBA entrant should use the canonical
+       shared-draft ledger, not whether the peer is also an entrant. A pro or
+       cross-year peer is settled as not_entering by _hwDraftTryResolve below.
+       Keeping the ledger is what makes the selected team/offer recoverable
+       after Host/Guest canonical snapshots. */
+    if(!peer||peer.retired||String(peer.phase||'')==='end')return false;
+    var sameYear=Number(peer.year)===Number(year);
+    var currentWantsNba=!!(state&&state._draftPick&&state._draftPick.NBA);
+    return sameYear||currentWantsNba;
   }
   if(typeof _phase12kCoordinateDraft==='function'){
     _phase12kCoordinateDraft=function(state){
       var st=state||G,peer=(typeof _phase12kPeer==='function')?_phase12kPeer(st):null;
-      return !!(typeof _phase12kIsDuo==='function'&&_phase12kIsDuo()&&peer&&_hwDraftPeerEligible(peer.p,st&&st.year));
+      return !!(typeof _phase12kIsDuo==='function'&&_phase12kIsDuo()&&peer&&_hwDraftPeerEligible(peer.p,st&&st.year,st));
     };
   }
   if(typeof _phase12kTryResolveDraft==='function'){
@@ -27218,6 +27222,122 @@ if(typeof identityPreviewDefaultOpen==='function'){
       }catch(e){try{console.warn('[Hardwood hotfix] draft repair',e);}catch(_){}}
       return _hwBaseTryResolveDraft.apply(this,arguments);
     };
+  }
+
+
+  /* ------------------------------------------------------------------
+     DRAFT RESULT INVARIANT: draftResults may never render as an empty shell.
+     Prefer the immutable shared-draft record, then a local last-known-good
+     backup. Old v1 broken saves get an explicit one-click rebuild fallback.
+     ------------------------------------------------------------------ */
+  function _hwDraftPlayerId(st){
+    try{return String((st&&st._sharedPlayerId)||(typeof _phase12kId==='function'&&_phase12kId(st))||(GameSession&&GameSession.activePlayerId)||'');}catch(_){return String(GameSession&&GameSession.activePlayerId||'');}
+  }
+  function _hwDraftBackupKey(st){
+    try{
+      var p=st||G,s=GameSession,w=s&&s.world||{},seed=String(w.seed||w.worldSeed||'HARDWOOD'),id=_hwDraftPlayerId(p)||'P',year=Number(p&&p.year)||0;
+      return 'hardwood:draft-result:v2:'+seed+':'+id+':'+year;
+    }catch(_){return '';}
+  }
+  function _hwSaveDraftBackup(st){
+    try{
+      var p=st||G,key=_hwDraftBackupKey(p);if(!key||typeof localStorage==='undefined')return false;
+      var offers=Array.isArray(p._offers)?p._offers:[];
+      if(!offers.length&&!p._nbaUndrafted&&!p._nbaDraftDecisionOffer&&!p._pendingDraftOffer)return false;
+      localStorage.setItem(key,JSON.stringify({year:Number(p.year)||0,offers:offers,nbaUndrafted:!!p._nbaUndrafted,undraftedBridge:p._undraftedBridge||null,summerFallback:p._summerLeagueFallbackOffers||[],phase:String(p.phase||''),savedAt:Date.now()}));
+      return true;
+    }catch(_){return false;}
+  }
+  function _hwRestoreDraftBackup(st){
+    try{
+      var p=st||G,key=_hwDraftBackupKey(p);if(!key||typeof localStorage==='undefined')return false;
+      var raw=localStorage.getItem(key);if(!raw)return false;var row=JSON.parse(raw);if(!row||Number(row.year)!==Number(p.year))return false;
+      if(Array.isArray(row.offers)&&row.offers.length){p._offers=row.offers;p._draftMode=true;p._nbaUndrafted=false;return true;}
+      if(row.nbaUndrafted){p._nbaUndrafted=true;p._undraftedBridge=row.undraftedBridge||p._undraftedBridge;p._summerLeagueFallbackOffers=Array.isArray(row.summerFallback)?row.summerFallback:p._summerLeagueFallbackOffers;return true;}
+    }catch(_){ }
+    return false;
+  }
+  function _hwRepairDraftResultState(st){
+    var p=st||G;if(!p)return false;
+    if(Array.isArray(p._offers)&&p._offers.length){_hwSaveDraftBackup(p);return true;}
+    try{
+      var rec=typeof _phase12wDraftRecordForPlayer==='function'?_phase12wDraftRecordForPlayer(p):null,id=_hwDraftPlayerId(p);
+      if(rec&&rec.resolved&&id&&rec.results&&rec.results[id]){
+        try{if(typeof _phase12wEnsureDraftPlayerFromCanonical==='function')_phase12wEnsureDraftPlayerFromCanonical(p,rec,id,{recoverPhase:false});}catch(_){}
+        if(Array.isArray(p._offers)&&p._offers.length){_hwSaveDraftBackup(p);return true;}
+        var res=rec.results[id];
+        if(res&&res.pick&&typeof _phase12wDeterministicNbaOffer==='function'){
+          var offer=_phase12wDeterministicNbaOffer(p,rec,id);
+          if(offer){p._offers=[offer];p._draftMode=true;p._nbaUndrafted=false;p._phase12kDraftYear=Number(rec.year)||Number(p.year)||0;_hwSaveDraftBackup(p);return true;}
+        }
+        if(res&&!res.pick){p._nbaUndrafted=true;return true;}
+      }
+    }catch(e){try{console.warn('[Hardwood hotfix] canonical draft result repair',e);}catch(_){} }
+    return _hwRestoreDraftBackup(p);
+  }
+  function _hwDeterministicRecoveryEval(st){
+    var p=st||G,old=null,changed=false;
+    try{
+      if(typeof _phase12kDraftEval!=='function')return null;
+      if(typeof _rng!=='undefined'&&typeof _mulberry32==='function'&&typeof _hashSeed==='function'){
+        old=_rng;var s=GameSession,w=s&&s.world||{},seed=String(w.seed||'HARDWOOD')+'|orphan-draft-recovery|'+_hwDraftPlayerId(p)+'|'+String(p.year||0)+'|'+String(p._combineData&&p._combineData.score||'');_rng=_mulberry32(_hashSeed(seed));changed=true;
+      }
+      return _phase12kDraftEval(p);
+    }catch(_){return null;}finally{if(changed)try{_rng=old;}catch(_){}}
+  }
+  function _hwRebuildOrphanDraft(st){
+    try{
+      var p=st||G;if(!p||!p._combineComplete||!p._combineData)return false;
+      p._draftPick=p._draftPick&&typeof p._draftPick==='object'?p._draftPick:{};p._draftPick.NBA=true;
+      var evalData=_hwDeterministicRecoveryEval(p);if(!evalData)return false;
+      var id=_hwDraftPlayerId(p),s=GameSession,w=typeof ensureSharedMilestoneWorld==='function'?ensureSharedMilestoneWorld(GameSession&&GameSession.world):GameSession&&GameSession.world;
+      if(s&&s.mode==='online_duo'&&s.network&&s.network.connected&&s.network.role==='guest'&&id==='P2'&&typeof queueHumanOperation==='function'){
+        p._phase12kDraftWaitingYear=Number(p.year)||0;p.phase='sharedDraftWait';
+        queueHumanOperation(p,'shared_draft.submit',{year:Number(p.year)||0,evalData:evalData},{opId:'shared-draft-recovery|'+String(p.year||0)+'|'+id,actorId:id,world:w,session:s});
+        try{MultiplayerNetRuntime.lastGuestFingerprint='';if(typeof networkScheduleGuestProposal==='function')networkScheduleGuestProposal();}catch(_){}
+      }else if(typeof _phase12kSubmitDraftEvaluationDirect==='function'){
+        _phase12kSubmitDraftEvaluationDirect(p,evalData,w,s);
+      }else return false;
+      return true;
+    }catch(e){try{console.error('[Hardwood hotfix] orphan draft rebuild',e);}catch(_){}return false;}
+  }
+  if(typeof _phase12kApplyDraftOutcome==='function'){
+    var _hwBaseApplyDraftOutcome=_phase12kApplyDraftOutcome;
+    _phase12kApplyDraftOutcome=function(){var out=_hwBaseApplyDraftOutcome.apply(this,arguments);try{_hwSaveDraftBackup(arguments[0]);}catch(_){}return out;};
+  }
+  if(typeof finalizeDraftResults==='function'){
+    var _hwBaseFinalizeDraftResults=finalizeDraftResults;
+    finalizeDraftResults=function(){var out=_hwBaseFinalizeDraftResults.apply(this,arguments);try{setTimeout(function(){_hwSaveDraftBackup(G);},0);}catch(_){}return out;};
+  }
+  if(typeof draftResultsHTML==='function'){
+    var _hwBaseDraftResultsHTML=draftResultsHTML;
+    draftResultsHTML=function(){
+      try{_hwRepairDraftResultState(G);}catch(_){}
+      var html=_hwBaseDraftResultsHTML.apply(this,arguments),empty=!(Array.isArray(G&&G._offers)&&G._offers.length);
+      if(empty&&G&&String(G.phase||'')==='draftResults'){
+        html+='<div class="panel" style="border-color:rgba(242,84,91,.45)" data-hw-draft-empty-repair><div class="label" style="color:var(--red)">選秀結果同步修復</div><p class="event-text">這個存檔的選秀頁已經前進，但球隊 Offer 沒有跟著同步。這不是正常的「沒有球隊」結果。</p><button type="button" class="btn gold" data-hw-draft-resync>重新同步選秀結果</button>'+(G._combineComplete&&G._combineData?'<button type="button" class="btn ghost mt8" data-hw-draft-rebuild>舊版存檔：重建本屆選秀結果</button>':'')+'</div>';
+      }
+      return html;
+    };
+  }
+  if(typeof document!=='undefined'&&document.addEventListener){
+    document.addEventListener('click',function(e){
+      var t=e.target&&e.target.closest?e.target.closest('[data-hw-draft-resync],[data-hw-draft-rebuild]'):null;if(!t)return;
+      if(t.hasAttribute('data-hw-draft-resync')){
+        if(_hwRepairDraftResultState(G)){render();return;}
+        try{
+          if(MultiplayerNetRuntime&&MultiplayerNetRuntime.role==='guest'){
+            MultiplayerNetRuntime.lastGuestFingerprint='';if(typeof networkSend==='function')networkSend({type:'HELLO',protocol:typeof HARDWOOD_NET_PROTOCOL!=='undefined'?HARDWOOD_NET_PROTOCOL:1,playerId:'P2'});if(typeof networkScheduleGuestProposal==='function')networkScheduleGuestProposal();
+          }else if(MultiplayerNetRuntime&&MultiplayerNetRuntime.role==='host'&&typeof networkSendCanonicalState==='function')networkSendCanonicalState('draftEmptyRepair');
+        }catch(_){}
+        try{toast('已要求重新同步選秀結果；若仍空白，請使用下方「重建本屆選秀結果」。',3200);}catch(_){}
+        setTimeout(function(){try{_hwRepairDraftResultState(G);render();}catch(_){}},550);return;
+      }
+      if(t.hasAttribute('data-hw-draft-rebuild')){
+        if(_hwRebuildOrphanDraft(G)){try{toast('正在重建這一屆的權威選秀紀錄…',2600);}catch(_){}render();}
+        else try{toast('目前資料不足，無法安全重建選秀結果。',3000);}catch(_){}
+      }
+    },false);
   }
 
   /* ------------------------------------------------------------------
