@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Privacy Policy - HardWood Life</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; line-height: 1.6; max-width: 720px; margin: 40px auto; padding: 0 20px; color: #222; }
+    h1, h2 { border-bottom: 1px solid #eee; padding-bottom: 6px; }
+    .lang-sep { margin: 40px 0; border-top: 2px dashed #ccc; }
+  </style>
+</head>
+<body>
+  <h1>隱私權政策（Privacy Policy）</h1>
+  <p>最後更新日期：2026 年 12 月</p>
+  <p>感謝您遊玩由 <strong>Tallen Games</strong> 開發的《<strong>HardWood Life 籃球人生</strong>》（以下簡稱「本遊戲」）。本隱私權政策旨在說明本遊戲如何處理您的資訊。</p>
+
+  <h2>1. 資料收集與儲存</h2>
+  <p>本遊戲為單機模擬遊戲，您的遊戲進度、球員資料與收藏紀錄皆儲存於您的行動裝置本地端，我們不會在自有伺服器上主動收集或儲存您的個人身分資訊。</p>
+
+  <h2>2. 第三方服務與應用程式內購買</h2>
+  <p>本遊戲透過 <strong>Google Play 商店</strong> 提供完整版解鎖之應用程式內購買（In-App Purchases）服務。交易過程中的付款資訊與購買紀錄由 Google Play 平台處理與驗證，本遊戲僅接收驗證結果以解鎖對應功能，不會取得您的信用卡或付款細節。相關隱私規範請參閱 <a href="https://policies.google.com/privacy" target="_blank">Google 隱私權政策</a>。</p>
+
+  <h2>3. 聯絡我們</h2>
+  <p>若您對本隱私權政策有任何疑問，請透過以下電子郵件與我們聯繫：<br>
+  Email：<strong>你的聯絡信箱@example.com</strong></p>
+
+  <div class="lang-sep"></div>
+
+  <h1>Privacy Policy (English)</h1>
+  <p>Last Updated: December 2026</p>
+  <p>Thank you for playing <strong>HardWood Life</strong>, developed by <strong>Tallen Games</strong> ("the Game"). This Privacy Policy explains how information is handled when you use the Game.</p>
+
+  <h2>1. Data Collection and Storage</h2>
+  <p>The Game operates locally on your device. Game progress, player records, and collection data are stored locally on your device. We do not collect or store personally identifiable information on our own servers.</p>
+
+  <h2>2. Third-Party Services & In-App Purchases</h2>
+  <p>The Game uses <strong>Google Play</strong> to process optional In-App Purchases for unlocking the full version. Payment processing and purchase verification are handled by Google Play. We only receive entitlement verification to unlock game features and do not have access to your payment details. Please refer to <a href="https://policies.google.com/privacy" target="_blank">Google's Privacy Policy</a> for more information.</p>
+
+  <h2>3. Contact Us</h2>
+  <p>If you have any questions regarding this Privacy Policy, please contact us at:<br>
+  Email: <strong>你的聯絡信箱@example.com</strong></p>
+</body>
+</html>
